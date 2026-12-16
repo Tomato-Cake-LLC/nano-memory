@@ -1,38 +1,43 @@
 # nano-memory
 
-Memory and continuity for Claude Code, in one SQLite file.
+Give Claude Code a memory it can search, and let it pick up where it left off when its context
+fills up.
 
-Compaction summaries lose things, and memory files pile up until only a slice of them fits in the
-context. nano-memory copies every session into `~/.claude/sessions.db` as it runs, and keeps
-memories and notes next to them. Claude finds all of it with plain `sqlite3` and full-text search.
+When Claude Code compacts a session, anything its summary didn't mention is gone. Its built-in
+memory files have one index, and Claude only gets the first 200 lines of it. With nano-memory,
+every session, memory and note goes into one SQLite file, `~/.claude/sessions.db`, and Claude
+searches it with `sqlite3`. We use it every day at Tomato Cake.
 
-- **Memories** are rows, versioned and searchable. Reading one records a use, so the ones that
-  keep helping rise to the top of the list each session starts with.
-- **No compaction.** When the context fills, it's cleared and Claude resumes from the DB: its
-  notes, tasks and the real transcript instead of a summary.
-- **Notes** are breadcrumbs Claude leaves for itself mid-task, with reminders as the context
-  fills up.
-- **Every past session** is searchable, so "why did we do it this way?" has an answer.
+What changes:
+- When the context fills up, Claude resumes from its own notes and the full transcript, instead
+  of a summary.
+- Each session starts with the memories Claude has read most and most recently. It finds the
+  rest by search.
+- Claude can look up any past session, so you can ask it why you did something in March.
+- Claude leaves itself notes as it works, and gets a reminder at each quarter of the context.
 
 ## Install
 
-Clone it somewhere permanent, then ask your agent to set it up:
+Clone it somewhere you'll keep it:
 
 ```sh
 git clone https://github.com/tomatocake/nano-memory ~/nano-memory
 ```
 
+Then ask your agent:
+
 > Read ~/nano-memory/skills/nano-memory-setup/SKILL.md and follow it to set up nano-memory.
 
-It needs [uv](https://docs.astral.sh/uv/) and `sqlite3` with FTS5. The setup asks before each
-change to your home folder, and imports Claude Code's old memory files if you have any.
+You need [uv](https://docs.astral.sh/uv/) and `sqlite3` with FTS5. Claude tells you about each
+change to your home folder before making it, and imports your old Claude Code memory files if
+you have any.
 
 ## Other agents
 
-The setup is split so you can adapt it: `nano-memory-setup` describes the pieces and their
-contracts, and `claude-code-setup` holds everything specific to Claude Code. Another harness
-needs its own version of the second, plus a reader for its transcript format.
+The setup comes in two skills, so you can port it. `nano-memory-setup` explains each piece and
+what it expects; `claude-code-setup` has everything specific to Claude Code. For another harness,
+write your own version of the second, plus a reader for its transcript format.
 
 ## Update
 
-`git pull`. The database migrates itself.
+Run `git pull`. The database upgrades itself in the next session.
