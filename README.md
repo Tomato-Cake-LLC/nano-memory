@@ -11,6 +11,15 @@ Nano-memory inverts the memory pattern by storing everything verbatim and lossle
 It stores everything as-is in a SQL db, then relies on the agent's superhuman search skills to make sense of it.
 Computers have a lot of memory, so storing everything is not a big deal!
 
+This was inspired by Arjun Kumar's [The bitter lesson for agent memory](https://hatchery.build/blog/the-bitter-lesson-for-agent-memory),
+which measured the same thing on the big memory benchmarks:
+
+> We argue that memory systems lose valuable task-relevant information during compression. In
+> contrast, agentic search over an event log defers compression until query time.
+
+> Stronger models are better at writing SQL queries and this translates directly into recall
+> scores.
+
 Nano-memory has 3 big components:
 
 ## The SQLite db
