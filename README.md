@@ -1,14 +1,15 @@
 # nano-memory
 
-Nano Memory is a 700-lines-of-markdown minimalistic replacement for your harness' memory and compaction system.
+Nano Memory is a 700-lines-of-markdown, minimalistic replacement for your harness' memory and compaction system.
 
-Most harnesses run afoul of the bitter lesson by trying to "help" modern models structure their memory by guessing what will be needed in the future.
-This is pervasive in many ideas like RAG, compaction summaries, compaction agents, writing "memories" and so on.
+Most harnesses run afoul of the bitter lesson: they try to "help" models structure their memory by guessing & summarizing what will be needed in the future.
+This is pervasive in many ideas like RAG, compaction summaries, compaction agents, writing memories and so on.
 
 It turns out, you don't need any of that, and Search Is All You Need :)
 
-Nano-memory inverts the memory pattern by storing everything verbatim and losslessly, discarding nothing upfront, then teaching your agent tips & tricks about how to search and abstract this mass of knowledge.
-Computers have a lot of memory, so storing everything is simply not a big deal.
+Nano-memory inverts the memory pattern by storing everything verbatim and losslessly. 
+It stores everything as-is in a SQL db, then relies on the agent's superhuman search skills to make sense of it.
+Computers have a lot of memory, so storing everything is not a big deal!
 
 Nano-memory has 3 big components:
 
