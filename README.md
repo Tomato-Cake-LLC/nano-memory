@@ -21,7 +21,7 @@ What changes:
 Clone it somewhere you'll keep it:
 
 ```sh
-git clone https://github.com/tomatocake/nano-memory ~/nano-memory
+git clone https://github.com/Tomato-Cake-LLC/nano-memory ~/nano-memory
 ```
 
 Then ask your agent:
