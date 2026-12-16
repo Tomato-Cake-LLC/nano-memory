@@ -7,7 +7,7 @@ This is pervasive in many ideas like RAG, compaction summaries, compaction agent
 
 It turns out, you don't need any of that, and Search Is All You Need :)
 
-Nano-memory inverts the memory pattern by storing everything verbatim and lossleslly, discarding nothing upfront, then teachhing your agent tips & tricks about how to search and abstract this mass of knowledge.
+Nano-memory inverts the memory pattern by storing everything verbatim and losslessly, discarding nothing upfront, then teaching your agent tips & tricks about how to search and abstract this mass of knowledge.
 Computers have a lot of memory, so storing everything is simply not a big deal.
 
 Nano-memory has 3 big components:
