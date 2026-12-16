@@ -1,6 +1,6 @@
 # nano-memory
 
-Nano Memory is a 1000-lines-of-markdown minimalistic replacement for your harness' memory and compaction system.
+Nano Memory is a 700-lines-of-markdown minimalistic replacement for your harness' memory and compaction system.
 
 Most harnesses run afoul of the bitter lesson by trying to "help" modern models structure their memory by guessing what will be needed in the future.
 This is pervasive in many ideas like RAG, compaction summaries, compaction agents, writing "memories" and so on.
