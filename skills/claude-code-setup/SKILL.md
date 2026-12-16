@@ -61,7 +61,16 @@ From a folder outside any repo, `claude plugin list` should show `no-compaction@
 scope user, loaded. It replaces every compaction in the main conversation, `/compact`
 included; sub-agents compact as usual.
 
-## 4. Restart
+## 4. The instructions
+
+Add this line to `~/.claude/CLAUDE.md`, so Claude loads them in every session and `git pull`
+updates them:
+
+```
+@<clone>/instructions.md
+```
+
+## 5. Restart
 
 Hooks, MCP servers and mods load at session start: ask the user to restart running sessions.
 Then do "Check it works" in **nano-memory-setup**.

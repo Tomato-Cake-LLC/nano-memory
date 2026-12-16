@@ -42,8 +42,10 @@ write its transcript reader into `update_file` first, and keep the tests passing
 4. Link each folder in `<clone>/skills/` into the harness's user skills folder, as symlinks so
    `git pull` updates them: `ln -s <clone>/skills/memory-manual ~/.claude/skills/`. Copy instead
    where symlinks fail, e.g. Windows without developer mode.
-5. Append `<clone>/instructions.md` to the user's global instructions (`~/.claude/CLAUDE.md`).
-   Show the user first, and merge by hand with any memory instructions already there.
+5. Make the user's global instructions (CLAUDE.md, AGENTS.md...) load `<clone>/instructions.md`:
+   without it, the agent never learns the DB exists. **claude-code-setup** imports it; harnesses
+   without imports get a copy. Show the user first, and merge by hand with any memory
+   instructions already there.
 6. Copy existing transcripts in, in the background: a large history takes a few minutes.
    `uv run --script <clone>/session_db/session_db.py sync`
 7. Import old memory files, if the harness had any (below).
