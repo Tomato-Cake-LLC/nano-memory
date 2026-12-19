@@ -269,6 +269,31 @@ FROM memories WHERE session_id IS NOT NULL;
 """
 )
 
+# Tables added since v2, created when missing instead of bumping the version: older checkouts
+# scripts accept only their own version, and an extra table doesn't bother them.
+ADDED_TABLES = """
+-- An agent's to-do list. Append-only: the newest row per (session_id, task_id) is the task.
+CREATE TABLE IF NOT EXISTS tasks (
+  id         INTEGER PRIMARY KEY,
+  ts         TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+  session_id TEXT NOT NULL,
+  task_id    INTEGER NOT NULL,   -- 1, 2, 3... within the session
+  title      TEXT NOT NULL CHECK (title <> ''),
+  status     TEXT NOT NULL CHECK (status IN ('pending', 'in_progress', 'done', 'dropped')),
+  note       TEXT
+) STRICT;
+CREATE INDEX IF NOT EXISTS tasks_session ON tasks(session_id, task_id, id);
+CREATE TRIGGER IF NOT EXISTS tasks_no_update BEFORE UPDATE ON tasks
+  BEGIN SELECT RAISE(ABORT, 'tasks are append-only'); END;
+CREATE TRIGGER IF NOT EXISTS tasks_no_delete BEFORE DELETE ON tasks
+  BEGIN SELECT RAISE(ABORT, 'tasks are append-only'); END;
+
+CREATE VIEW IF NOT EXISTS current_tasks AS
+SELECT t.session_id, t.task_id, t.title, t.status, t.note, t.ts
+FROM tasks t
+JOIN (SELECT max(id) AS id FROM tasks GROUP BY session_id, task_id) v ON v.id = t.id;
+"""
+
 # Bump when SCHEMA changes, with a migration from the previous version.
 SCHEMA_VERSION = 2
 MIGRATIONS = {
@@ -336,6 +361,15 @@ def get_db(db_path: Path) -> sqlite3.Connection:
             raise
     if (version := get_schema_version(db)) != SCHEMA_VERSION:
         raise RuntimeError(f"{db_path} has schema v{version}, this script writes v{SCHEMA_VERSION}")
+    # The check keeps hooks from taking the write lock every run.
+    if not db.execute("SELECT 1 FROM sqlite_master WHERE name = 'current_tasks'").fetchone():
+        db.execute("BEGIN IMMEDIATE")
+        try:
+            db.executescript(ADDED_TABLES)
+            db.execute("COMMIT")
+        except BaseException:
+            db.execute("ROLLBACK")
+            raise
     return db
 
 

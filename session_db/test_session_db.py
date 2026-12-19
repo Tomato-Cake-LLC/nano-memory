@@ -146,6 +146,25 @@ def test_schema_is_created_once(tmp_path):
     assert get_db(path).execute("PRAGMA user_version").fetchone() == (SCHEMA_VERSION,)
 
 
+def test_tasks_keep_their_newest_row(db):
+    rows = [(1, "Write it", "pending"), (2, "Test it", "pending"), (1, "Write it", "done")]
+    for task_id, title, status in rows:
+        db.execute(
+            "INSERT INTO tasks(session_id, task_id, title, status) VALUES ('s1', ?, ?, ?)",
+            (task_id, title, status),
+        )
+    current = db.execute("SELECT task_id, status FROM current_tasks ORDER BY task_id").fetchall()
+    assert current == [(1, "done"), (2, "pending")]
+    with pytest.raises(sqlite3.IntegrityError):
+        db.execute("UPDATE tasks SET status = 'done'")
+
+
+def test_added_tables_reach_a_db_made_by_an_older_script(tmp_path):
+    path = tmp_path / "sessions.db"
+    get_db(path).executescript("DROP VIEW current_tasks; DROP TABLE tasks;")
+    assert get_db(path).execute("SELECT count(*) FROM current_tasks").fetchone() == (0,)
+
+
 def test_import_keeps_newest_skips_copies_and_links_the_write(db, tmp_path):
     main, cow = tmp_path / "main" / "memory", tmp_path / "cow" / "memory"
     write_memory(cow, "rg-dash-r", "rg -r is replace", "old advice", mtime=1000)
