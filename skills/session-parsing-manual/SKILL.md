@@ -29,6 +29,8 @@ Claude Code debugging, never for recall.
 - `images`: the bytes of image blocks and of images inside tool results.
 - `titles`: session titles as they changed. `files`: the import's read position per transcript.
 - `memories`, `memory_uses`, `current_memories`, `memory_recency`: see **memory-manual**.
+- `tasks` and `current_tasks` (view): an agent's to-do list, append-only; the newest row per
+  `(session_id, task_id)` is the task. Claude Code's own task tools don't write it.
 
 ## Columns worth knowing
 
