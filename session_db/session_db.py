@@ -270,16 +270,13 @@ FROM memories WHERE session_id IS NOT NULL;
 )
 
 # Bump when SCHEMA changes, with a migration from the previous version.
-SCHEMA_VERSION = 3
-# Each is SQL, or a function for what SQL can't do; both run in the migration's transaction.
+SCHEMA_VERSION = 2
 MIGRATIONS = {
     # v2 stores recaps and usage: rewind every transcript so they're read again, ids dedupe.
     # It also drops two line ids nothing reads.
     1: USAGE_TABLE
     + "UPDATE files SET offset = 0, lines = 0;"
     + "ALTER TABLE blocks DROP COLUMN uuid; ALTER TABLE blocks DROP COLUMN parent_uuid;",
-    # v3 corrects origins that Claude Code 2.1.352's format change made NULL or 'prompt'.
-    2: lambda db: repair_origins(db),
 }
 
 # Claude Code saves longer SessionStart output to a file and shows Claude only a preview.
@@ -331,11 +328,7 @@ def get_db(db_path: Path) -> sqlite3.Connection:
         try:
             # Read again under the lock: another hook may have migrated it meanwhile.
             if get_schema_version(db) == version:
-                step = MIGRATIONS[version]
-                if callable(step):
-                    step(db)
-                else:
-                    db.executescript(step)
+                db.executescript(MIGRATIONS[version])
                 db.execute(f"PRAGMA user_version = {version + 1}")
             db.execute("COMMIT")
         except BaseException:
@@ -680,39 +673,6 @@ def update_file_in_transaction(db: sqlite3.Connection, path: Path) -> int:
         (file_session, offset + end, line_no, file_id),
     )
     return added
-
-
-def repair_origins(db: sqlite3.Connection) -> None:
-    """A one-off patch: recompute every user block's origin from the transcripts still on disk."""
-    (trigger,) = db.execute(
-        "SELECT sql FROM sqlite_master WHERE name = 'blocks_no_update'"
-    ).fetchone()
-    db.execute("DROP TRIGGER blocks_no_update")
-    for path, offset in db.execute("SELECT path, offset FROM files").fetchall():
-        if not Path(path).exists():
-            continue
-        with open(path, "rb") as f:
-            data = f.read(offset)
-        for line_no, raw in enumerate(data.splitlines(), 1):
-            if not raw.strip():
-                continue
-            where = f"{path}:{line_no}"
-            line = json.loads(raw)
-            _, blocks = find_line_blocks(line, where)
-            user_text = [b["role"] == "user" and b["kind"] in ("text", "image") for b in blocks]
-            if not any(user_text):
-                continue
-            origin = compute_origin(line, where)
-            line_uuid = get_required(line, "uuid", str, where)
-            for idx, block in enumerate(blocks):
-                if user_text[idx]:
-                    db.execute(
-                        "UPDATE blocks SET origin = ? WHERE id = ? AND origin IS NOT ?",
-                        (origin, compute_block_id(line_uuid, idx, block), origin),
-                    )
-    # Transcripts since deleted: a queued message without a sender was a person's.
-    db.execute("UPDATE blocks SET origin = 'human' WHERE origin = 'prompt'")
-    db.execute(trigger)
 
 
 def find_session_files(transcript: Path) -> list[Path]:

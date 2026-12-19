@@ -290,26 +290,6 @@ def test_unknown_fields_are_ignored(db, tmp_path):
     assert db.execute("SELECT text FROM human_messages").fetchall() == [("hi",)]
 
 
-def test_a_v2_db_migrates_and_its_origins_are_patched(tmp_path):
-    path = tmp_path / "sessions.db"
-    db = get_db(path)
-    transcript = tmp_path / "s1.jsonl"
-    transcript.write_bytes(NEW_FORMAT_LINES)
-    update_file(db, transcript)
-    # What v2 stored: NULL for new-format prompts, the queue's mode for queued ones.
-    db.execute("DROP TRIGGER blocks_no_update")
-    db.execute("UPDATE blocks SET origin = NULL WHERE text IN ('typed', 'headless')")
-    db.execute("UPDATE blocks SET origin = 'prompt' WHERE text = 'queued'")
-    db.execute("CREATE TRIGGER blocks_no_update BEFORE UPDATE ON blocks"
-               " BEGIN SELECT RAISE(ABORT, 'blocks are append-only'); END")
-    db.execute("PRAGMA user_version = 2")
-    db = get_db(path)
-    assert sorted(db.execute("SELECT text FROM human_messages").fetchall()) == [
-        ("headless",), ("queued",), ("typed",)]
-    with pytest.raises(sqlite3.IntegrityError, match="append-only"):
-        db.execute("UPDATE blocks SET origin = 'peer'")
-
-
 def test_block_ids_are_global_and_copies_are_stored_once(db, tmp_path):
     reply = {"id": "msg_1", "role": "assistant"}
     lines = (
