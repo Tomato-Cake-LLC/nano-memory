@@ -9,6 +9,7 @@ import pytest
 from session_db import (
     SCHEMA_VERSION,
     SESSION_START_LIMIT,
+    FormatError,
     compute_global_id,
     compute_memories_start,
     compute_note_reply,
@@ -25,7 +26,10 @@ LINE_COUNTER = itertools.count()
 
 
 def make_line(type_: str, content, **extra) -> bytes:
-    line = {"type": type_, "sessionId": "s1", "uuid": f"u-{next(LINE_COUNTER)}", **extra}
+    line = {
+        "type": type_, "sessionId": "s1", "uuid": f"u-{next(LINE_COUNTER)}",
+        "timestamp": "2026-12-18T00:00:00.000Z", "cwd": "/repo", "gitBranch": "main", **extra,
+    }
     if type_ in ("user", "assistant") and "message" not in extra:
         line["message"] = {"role": type_, "content": content}
     return json.dumps(line).encode() + b"\n"
@@ -238,6 +242,72 @@ def test_human_messages_skip_injected_text(db, tmp_path):
     update_file(db, transcript)
     rows = db.execute("SELECT text FROM human_messages").fetchall()
     assert sorted(rows) == [("a claude -p prompt",), ("sent mid-turn",), ("typed by a human",)]
+
+
+# Claude Code 2.1.352 dropped `origin` from prompts and queued messages.
+NEW_FORMAT_LINES = (
+    make_line("user", "typed", turnOrigin="human", promptSource="typed")
+    + make_line("user", "headless", turnOrigin="sdk", promptSource="sdk", entrypoint="sdk-cli")
+    + make_line("user", "[Request interrupted by user]")
+    + make_line("attachment", None, attachment={
+        "type": "queued_command", "prompt": "queued", "commandMode": "prompt", "humanTurn": True})
+)
+
+
+def test_new_format_prompts_are_human(db, tmp_path):
+    transcript = tmp_path / "s1.jsonl"
+    transcript.write_bytes(NEW_FORMAT_LINES)
+    update_file(db, transcript)
+    rows = db.execute("SELECT text, origin FROM blocks ORDER BY ts, id").fetchall()
+    assert sorted(rows, key=str) == sorted([
+        ("typed", "human"), ("headless", "human"), ("queued", "human"),
+        ("[Request interrupted by user]", None),
+    ], key=str)
+
+
+@pytest.mark.parametrize("line, problem", [
+    (make_line("user", "hi", turnOrigin="telepathy"), "'turnOrigin' has the unknown value"),
+    (make_line("user", "hi", origin={"kind": "human"}, turnOrigin="peer"), "but 'turnOrigin' says"),
+    (make_line("user", "hi", timestamp=1766016000), "'timestamp' is a int, not a str"),
+    (make_line("user", "hi", isMeta="yes"), "'isMeta' is a str, not a bool"),
+    (make_line("attachment", None, attachment={"type": "queued_command", "prompt": "hi"}),
+     "a queued message names no sender"),
+    (json.dumps({"type": "user", "timestamp": "t", "message": {"role": "user", "content": "hi"}})
+     .encode() + b"\n", "'uuid' is missing"),
+])
+def test_format_changes_fail_without_moving_the_read_position(db, tmp_path, line, problem):
+    transcript = tmp_path / "s1.jsonl"
+    transcript.write_bytes(line)
+    with pytest.raises(FormatError, match=problem):
+        update_file(db, transcript)
+    assert db.execute("SELECT count(*) FROM files").fetchone() == (0,)
+
+
+def test_unknown_fields_are_ignored(db, tmp_path):
+    transcript = tmp_path / "s1.jsonl"
+    transcript.write_bytes(make_line("user", "hi", turnOrigin="human", hologramMode=True))
+    update_file(db, transcript)
+    assert db.execute("SELECT text FROM human_messages").fetchall() == [("hi",)]
+
+
+def test_a_v2_db_migrates_and_its_origins_are_patched(tmp_path):
+    path = tmp_path / "sessions.db"
+    db = get_db(path)
+    transcript = tmp_path / "s1.jsonl"
+    transcript.write_bytes(NEW_FORMAT_LINES)
+    update_file(db, transcript)
+    # What v2 stored: NULL for new-format prompts, the queue's mode for queued ones.
+    db.execute("DROP TRIGGER blocks_no_update")
+    db.execute("UPDATE blocks SET origin = NULL WHERE text IN ('typed', 'headless')")
+    db.execute("UPDATE blocks SET origin = 'prompt' WHERE text = 'queued'")
+    db.execute("CREATE TRIGGER blocks_no_update BEFORE UPDATE ON blocks"
+               " BEGIN SELECT RAISE(ABORT, 'blocks are append-only'); END")
+    db.execute("PRAGMA user_version = 2")
+    db = get_db(path)
+    assert sorted(db.execute("SELECT text FROM human_messages").fetchall()) == [
+        ("headless",), ("queued",), ("typed",)]
+    with pytest.raises(sqlite3.IntegrityError, match="append-only"):
+        db.execute("UPDATE blocks SET origin = 'peer'")
 
 
 def test_block_ids_are_global_and_copies_are_stored_once(db, tmp_path):

@@ -77,7 +77,8 @@ CREATE TABLE blocks (
   kind           TEXT NOT NULL,            -- text | thinking | tool_use | tool_result | image
                                            -- | hook_output | recap (Claude's summary on return)
   origin         TEXT,                     -- who sent a user text: human | peer | coordinator
-                                           -- | task-notification | meta | compact-summary
+                                           -- | task-notification | auto-continuation
+                                           -- | scheduled | meta | compact-summary
   model          TEXT,                     -- assistant only
   context_tokens INTEGER,                  -- assistant only: the context's size at that reply
   cwd            TEXT,
@@ -269,13 +270,16 @@ FROM memories WHERE session_id IS NOT NULL;
 )
 
 # Bump when SCHEMA changes, with a migration from the previous version.
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
+# Each is SQL, or a function for what SQL can't do; both run in the migration's transaction.
 MIGRATIONS = {
     # v2 stores recaps and usage: rewind every transcript so they're read again, ids dedupe.
     # It also drops two line ids nothing reads.
     1: USAGE_TABLE
     + "UPDATE files SET offset = 0, lines = 0;"
     + "ALTER TABLE blocks DROP COLUMN uuid; ALTER TABLE blocks DROP COLUMN parent_uuid;",
+    # v3 corrects origins that Claude Code 2.1.352's format change made NULL or 'prompt'.
+    2: lambda db: repair_origins(db),
 }
 
 # Claude Code saves longer SessionStart output to a file and shows Claude only a preview.
@@ -290,6 +294,19 @@ CONTEXT_HOOK_EVENTS = {"SessionStart", "UserPromptSubmit", "PostToolUse"}
 # Together they're the context's size at a reply.
 CONTEXT_USAGE_KEYS = ("input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens")
 TITLE_KINDS = {"ai-title": "ai", "custom-title": "custom"}
+HOOK_ATTACHMENTS = {"hook_success", "hook_additional_context"}
+# Closed sets, like serde enums: a value Claude Code adds fails the import until it's mapped.
+ROLES = {"user": "user", "assistant": "assistant"}
+ORIGINS = {k: k for k in ("human", "peer", "coordinator", "task-notification", "auto-continuation")}
+TURN_ORIGINS = {
+    "human": "human",
+    "sdk": "human",  # a headless `claude -p` prompt
+    "peer": "peer",
+    "task_notification": "task-notification",
+    "auto_continuation": "auto-continuation",
+    "scheduled": "scheduled",
+}
+COMMAND_MODES = {"prompt": "prompt", "task-notification": "task-notification"}
 
 
 def get_db(db_path: Path) -> sqlite3.Connection:
@@ -314,7 +331,11 @@ def get_db(db_path: Path) -> sqlite3.Connection:
         try:
             # Read again under the lock: another hook may have migrated it meanwhile.
             if get_schema_version(db) == version:
-                db.executescript(MIGRATIONS[version])
+                step = MIGRATIONS[version]
+                if callable(step):
+                    step(db)
+                else:
+                    db.executescript(step)
                 db.execute(f"PRAGMA user_version = {version + 1}")
             db.execute("COMMIT")
         except BaseException:
@@ -343,11 +364,43 @@ def compute_block_id(line_uuid: str, idx: int, block: dict) -> int:
     return compute_global_id(f"block:{line_uuid}:{idx}")
 
 
+class FormatError(ValueError):
+    """A transcript line lacks a field we read, or holds it with another type or value."""
+
+    def __init__(self, where: str, problem: str):
+        super().__init__(f"{where}: {problem}. Did Claude Code change its transcript format?")
+
+
+def get_optional[T](obj: dict, key: str, kind: type[T], where: str) -> T | None:
+    """Like a serde `Option<T>`: absent and null are None, any other type is an error."""
+    value = obj.get(key)
+    # bool is an int subclass: True is no token count.
+    if value is None or (isinstance(value, kind) and not (kind is int and isinstance(value, bool))):
+        return value
+    raise FormatError(where, f"{key!r} is a {type(value).__name__}, not a {kind.__name__}")
+
+
+def get_required[T](obj: dict, key: str, kind: type[T], where: str) -> T:
+    value = get_optional(obj, key, kind, where)
+    if value is None:
+        raise FormatError(where, f"{key!r} is missing")
+    return value
+
+
+def get_variant[T](obj: dict, key: str, variants: dict[str, T], where: str) -> T | None:
+    """Like a serde enum: an optional string field mapped through a closed set of values."""
+    value = get_optional(obj, key, str, where)
+    if value is not None and value not in variants:
+        raise FormatError(where, f"{key!r} has the unknown value {value!r}")
+    return None if value is None else variants[value]
+
+
 def compute_image(part: dict, where: str) -> tuple[str, bytes]:
-    source = part["source"]
-    if source["type"] != "base64":
-        raise ValueError(f"{where}: unknown image source type {source['type']!r}")
-    return source["media_type"], base64.b64decode(source["data"])
+    source = get_required(part, "source", dict, where)
+    if get_required(source, "type", str, where) != "base64":
+        raise FormatError(where, f"unknown image source type {source['type']!r}")
+    media_type = get_required(source, "media_type", str, where)
+    return media_type, base64.b64decode(get_required(source, "data", str, where))
 
 
 def compute_result(content: str | list, where: str) -> tuple[str, list]:
@@ -356,115 +409,156 @@ def compute_result(content: str | list, where: str) -> tuple[str, list]:
         return content, []
     parts, images = [], []
     for idx, part in enumerate(content):
-        if part["type"] == "text":
-            parts.append(part["text"])
-        elif part["type"] == "image":
+        kind = get_required(part, "type", str, where)
+        if kind == "text":
+            parts.append(get_required(part, "text", str, where))
+        elif kind == "image":
             images.append((idx, *compute_image(part, where)))
-        elif part["type"] not in NON_TEXT_RESULT_PARTS:
-            raise ValueError(f"{where}: unknown tool_result part type {part['type']!r}")
+        elif kind not in NON_TEXT_RESULT_PARTS:
+            raise FormatError(where, f"unknown tool_result part type {kind!r}")
     return "\n".join(parts), images
+
+
+def get_content(obj: dict, key: str, where: str) -> str | list:
+    content = get_required(obj, key, object, where)
+    if not isinstance(content, (str, list)):
+        raise FormatError(where, f"{key!r} is a {type(content).__name__}, not a str or list")
+    return content
 
 
 def compute_blocks(message: dict, where: str) -> list[dict]:
     """The blocks of one message; each may carry `images` as (idx, media_type, data)."""
-    role = message["role"]
-    content = message["content"]
+    role = get_variant(message, "role", ROLES, where)
+    if role is None:
+        raise FormatError(where, "'role' is missing")
+    content = get_content(message, "content", where)
     if isinstance(content, str):
         return [{"role": role, "kind": "text", "text": content}]
     blocks = []
     for block in content:
-        kind = block["type"]
+        kind = get_required(block, "type", str, where)
         row = {"role": role, "kind": kind}
         if kind == "text":
-            row["text"] = block["text"]
+            row["text"] = get_required(block, "text", str, where)
         elif kind == "thinking":
-            row["text"] = block["thinking"]
+            row["text"] = get_required(block, "thinking", str, where)
         elif kind == "tool_use":
-            row["tool_name"] = block["name"]
-            row["tool_use_id"] = block["id"]
-            row["text"] = json.dumps(block["input"], ensure_ascii=False)
+            row["tool_name"] = get_required(block, "name", str, where)
+            row["tool_use_id"] = get_required(block, "id", str, where)
+            tool_input = get_required(block, "input", dict, where)
+            row["text"] = json.dumps(tool_input, ensure_ascii=False)
         elif kind == "tool_result":
-            row["tool_use_id"] = block["tool_use_id"]
-            row["is_error"] = int(bool(block.get("is_error")))
-            row["text"], row["images"] = compute_result(block.get("content", ""), where)
+            row["tool_use_id"] = get_required(block, "tool_use_id", str, where)
+            row["is_error"] = int(bool(get_optional(block, "is_error", bool, where)))
+            content = get_content(block, "content", where) if "content" in block else ""
+            row["text"], row["images"] = compute_result(content, where)
         # A user-attached PDF is shaped like an image, so it shares the images table.
         elif kind in ("image", "document"):
             row["text"] = None
             row["images"] = [(0, *compute_image(block, where))]
         else:
-            raise ValueError(f"{where}: unknown content block type {kind!r}")
+            raise FormatError(where, f"unknown content block type {kind!r}")
         blocks.append(row)
     return blocks
 
 
 def find_line_blocks(line: dict, where: str) -> tuple[dict, list[dict]]:
     """The message a transcript line carries and its blocks; most lines carry none."""
-    attachment = line.get("attachment") or {}
-    if line["type"] in ("user", "assistant"):
-        message = line["message"]
+    line_type = get_required(line, "type", str, where)
+    attachment = get_optional(line, "attachment", dict, where) or {}
+    attachment_type = get_optional(attachment, "type", str, where)
+    if line_type in ("user", "assistant"):
+        message = get_required(line, "message", dict, where)
     # Messages sent while Claude works arrive as attachments, not user lines.
-    elif line["type"] == "attachment" and attachment["type"] == "queued_command":
-        message = {"role": "user", "content": attachment["prompt"]}
-    elif line["type"] == "attachment" and (
-        attachment["type"] == "hook_additional_context"
-        or (
-            attachment["type"] == "hook_success"
-            and attachment["hookEvent"] in CONTEXT_HOOK_EVENTS
-            and attachment.get("content")
-        )
-    ):
-        # additionalContext arrives as a list of strings, plain output as one string.
-        content = attachment["content"]
-        text = "\n".join(content) if isinstance(content, list) else content
-        hook = {"role": "user", "kind": "hook_output", "tool_name": attachment["hookEvent"],
-                "text": text}
-        return {}, [hook]
-    elif line["type"] == "system" and line.get("subtype") == "away_summary":
-        return {}, [{"role": "assistant", "kind": "recap", "text": line["content"]}]
+    elif line_type == "attachment" and attachment_type == "queued_command":
+        message = {"role": "user", "content": get_content(attachment, "prompt", where)}
+    elif line_type == "attachment" and attachment_type in HOOK_ATTACHMENTS:
+        event = get_required(attachment, "hookEvent", str, where)
+        content = attachment.get("content")
+        # Plain output is a string, additionalContext a list of strings.
+        if isinstance(content, list) and all(isinstance(part, str) for part in content):
+            content = "\n".join(content)
+        elif content is not None and not isinstance(content, str):
+            raise FormatError(where, "hook 'content' is neither a str nor a list of str")
+        if not content or (attachment_type == "hook_success" and event not in CONTEXT_HOOK_EVENTS):
+            return {}, []
+        return {}, [{"role": "user", "kind": "hook_output", "tool_name": event, "text": content}]
+    elif line_type == "system" and get_optional(line, "subtype", str, where) == "away_summary":
+        recap = get_required(line, "content", str, where)
+        return {}, [{"role": "assistant", "kind": "recap", "text": recap}]
     else:
         return {}, []
     return message, compute_blocks(message, where)
 
 
-def compute_origin(line: dict) -> str | None:
-    """Who sent a user line's text."""
-    if line.get("isCompactSummary"):
+def compute_origin(line: dict, where: str) -> str | None:
+    """Who sent a user line's text; None for Claude Code's own (interrupts, `!` commands)."""
+    if get_optional(line, "isCompactSummary", bool, where):
         return "compact-summary"
-    if line.get("isMeta"):
+    if get_optional(line, "isMeta", bool, where):
         return "meta"
-    attachment = line.get("attachment") or {}
-    if kind := (line.get("origin") or attachment.get("origin") or {}).get("kind"):
-        return kind
-    if attachment.get("type") == "queued_command":
-        return attachment["commandMode"]
-    # Headless `claude -p` prompts carry no origin.
-    if line["type"] == "user" and line.get("entrypoint") == "sdk-cli":
+    attachment = get_optional(line, "attachment", dict, where) or {}
+    if get_optional(attachment, "type", str, where) == "queued_command":
+        return compute_queued_origin(attachment, where)
+    # Claude Code once wrote `origin`, now `turnOrigin`, and for a while both: they must agree.
+    origin = get_variant(get_optional(line, "origin", dict, where) or {}, "kind", ORIGINS, where)
+    turn = get_variant(line, "turnOrigin", TURN_ORIGINS, where)
+    if origin and turn and origin != turn:
+        raise FormatError(where, f"'origin' says {origin!r} but 'turnOrigin' says {turn!r}")
+    if origin or turn:
+        return origin or turn
+    # Older headless `claude -p` prompts carry neither.
+    if get_optional(line, "entrypoint", str, where) == "sdk-cli":
         return "human"
     return None
 
 
-def compute_context_tokens(message: dict) -> int | None:
-    usage = message.get("usage")
+def compute_queued_origin(attachment: dict, where: str) -> str:
+    """Who sent a message queued while Claude worked: every one has a sender."""
+    if origin := get_variant(get_optional(attachment, "origin", dict, where) or {}, "kind",
+                             ORIGINS, where):
+        return origin
+    mode = get_variant(attachment, "commandMode", COMMAND_MODES, where)
+    if mode == "task-notification":
+        return mode
+    if get_optional(attachment, "humanTurn", bool, where):
+        return "human"
+    raise FormatError(where, "a queued message names no sender")
+
+
+def compute_context_tokens(message: dict, where: str) -> int | None:
+    usage = get_optional(message, "usage", dict, where)
     if not usage:
         return None
-    return sum(usage.get(k) or 0 for k in CONTEXT_USAGE_KEYS)
+    return sum(get_optional(usage, k, int, where) or 0 for k in CONTEXT_USAGE_KEYS)
 
 
 def put_line(db: sqlite3.Connection, line: dict, session_id: str | None, where: str) -> None:
-    if line["type"] in TITLE_KINDS:
-        put_title(db, line["sessionId"], TITLE_KINDS[line["type"]], line)
+    line_type = get_required(line, "type", str, where)
+    if line_type in TITLE_KINDS:
+        put_title(db, TITLE_KINDS[line_type], line, where)
         return
     message, blocks = find_line_blocks(line, where)
     if not blocks:
         return
+    line_uuid = get_required(line, "uuid", str, where)
+    fields = {
+        "agent_id": get_optional(line, "agentId", str, where),
+        "ts": get_required(line, "timestamp", str, where),
+        "model": get_optional(message, "model", str, where),
+        "context_tokens": compute_context_tokens(message, where),
+        "cwd": get_optional(line, "cwd", str, where),
+        "git_branch": get_optional(line, "gitBranch", str, where),
+    }
     # An assistant reply is split over one line per block; they share message.id.
-    message_id = compute_global_id(f"message:{message.get('id') or line['uuid']}")
-    origin = compute_origin(line)
-    if usage := message.get("usage"):
-        put_usage(db, message_id, session_id, line, message.get("model"), usage)
+    message_key = get_optional(message, "id", str, where) or line_uuid
+    message_id = compute_global_id(f"message:{message_key}")
+    if usage := get_optional(message, "usage", dict, where):
+        put_usage(db, message_id, session_id, fields, usage, where)
+    user_text = [block["role"] == "user" and block["kind"] in ("text", "image") for block in blocks]
+    origin = compute_origin(line, where) if any(user_text) else None
     for idx, block in enumerate(blocks):
-        block_id = compute_block_id(line["uuid"], idx, block)
-        user_text = block["role"] == "user" and block["kind"] in ("text", "image")
+        block_id = compute_block_id(line_uuid, idx, block)
         inserted = db.execute(
             "INSERT INTO blocks(id, message_id, idx, session_id, agent_id,"
             " ts, role, kind, origin, model, context_tokens, cwd, git_branch, tool_name,"
@@ -472,10 +566,9 @@ def put_line(db: sqlite3.Connection, line: dict, session_id: str | None, where: 
             " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
             " ON CONFLICT (id) DO NOTHING",
             (
-                block_id, message_id, idx, session_id,
-                line.get("agentId"), line.get("timestamp"), block["role"], block["kind"],
-                origin if user_text else None, message.get("model"),
-                compute_context_tokens(message), line.get("cwd"), line.get("gitBranch"),
+                block_id, message_id, idx, session_id, fields["agent_id"], fields["ts"],
+                block["role"], block["kind"], origin if user_text[idx] else None,
+                fields["model"], fields["context_tokens"], fields["cwd"], fields["git_branch"],
                 block.get("tool_name"), block.get("tool_use_id"), block.get("is_error"),
                 block.get("text"),
             ),
@@ -494,14 +587,14 @@ def put_line(db: sqlite3.Connection, line: dict, session_id: str | None, where: 
 
 
 def put_usage(
-    db: sqlite3.Connection, message_id: int, session_id: str | None, line: dict,
-    model: str | None, usage: dict,
+    db: sqlite3.Connection, message_id: int, session_id: str | None, fields: dict, usage: dict,
+    where: str,
 ) -> None:
-    cache_writes = usage.get("cache_creation") or {}
+    cache_writes = get_optional(usage, "cache_creation", dict, where) or {}
     # Older replies only have the total, which was all 5-minute writes then.
-    cache_write_5m = cache_writes.get(
-        "ephemeral_5m_input_tokens", usage.get("cache_creation_input_tokens") or 0
-    )
+    cache_write_5m = get_optional(cache_writes, "ephemeral_5m_input_tokens", int, where)
+    if cache_write_5m is None:
+        cache_write_5m = get_optional(usage, "cache_creation_input_tokens", int, where) or 0
     db.execute(
         "INSERT INTO usage(message_id, session_id, agent_id, ts, model, input_tokens,"
         " output_tokens, cache_read_tokens, cache_write_5m_tokens, cache_write_1h_tokens)"
@@ -512,17 +605,19 @@ def put_usage(
         " cache_write_5m_tokens = excluded.cache_write_5m_tokens,"
         " cache_write_1h_tokens = excluded.cache_write_1h_tokens",
         (
-            message_id, session_id, line.get("agentId"), line.get("timestamp"), model,
-            usage["input_tokens"], usage["output_tokens"],
-            usage.get("cache_read_input_tokens") or 0, cache_write_5m,
-            cache_writes.get("ephemeral_1h_input_tokens", 0),
+            message_id, session_id, fields["agent_id"], fields["ts"], fields["model"],
+            get_required(usage, "input_tokens", int, where),
+            get_required(usage, "output_tokens", int, where),
+            get_optional(usage, "cache_read_input_tokens", int, where) or 0, cache_write_5m,
+            get_optional(cache_writes, "ephemeral_1h_input_tokens", int, where) or 0,
         ),
     )
 
 
-def put_title(db: sqlite3.Connection, session_id: str, kind: str, line: dict) -> None:
+def put_title(db: sqlite3.Connection, kind: str, line: dict, where: str) -> None:
     """Claude Code repeats titles on every resume: store only changes."""
-    title = line["aiTitle"] if kind == "ai" else line["customTitle"]
+    session_id = get_required(line, "sessionId", str, where)
+    title = get_required(line, "aiTitle" if kind == "ai" else "customTitle", str, where)
     latest = db.execute(
         "SELECT title FROM titles WHERE session_id = ? AND kind = ? ORDER BY id DESC LIMIT 1",
         (session_id, kind),
@@ -573,8 +668,11 @@ def update_file_in_transaction(db: sqlite3.Connection, path: Path) -> int:
         if not raw.strip():
             continue
         line = json.loads(raw)
-        file_session = file_session or line.get("sessionId")
-        session_id = line.get("sessionId") or file_session
+        if not isinstance(line, dict):
+            raise FormatError(where, "the line is not a JSON object")
+        line_session = get_optional(line, "sessionId", str, where)
+        file_session = file_session or line_session
+        session_id = line_session or file_session
         put_line(db, line, session_id, where)
         added += 1
     db.execute(
@@ -582,6 +680,39 @@ def update_file_in_transaction(db: sqlite3.Connection, path: Path) -> int:
         (file_session, offset + end, line_no, file_id),
     )
     return added
+
+
+def repair_origins(db: sqlite3.Connection) -> None:
+    """A one-off patch: recompute every user block's origin from the transcripts still on disk."""
+    (trigger,) = db.execute(
+        "SELECT sql FROM sqlite_master WHERE name = 'blocks_no_update'"
+    ).fetchone()
+    db.execute("DROP TRIGGER blocks_no_update")
+    for path, offset in db.execute("SELECT path, offset FROM files").fetchall():
+        if not Path(path).exists():
+            continue
+        with open(path, "rb") as f:
+            data = f.read(offset)
+        for line_no, raw in enumerate(data.splitlines(), 1):
+            if not raw.strip():
+                continue
+            where = f"{path}:{line_no}"
+            line = json.loads(raw)
+            _, blocks = find_line_blocks(line, where)
+            user_text = [b["role"] == "user" and b["kind"] in ("text", "image") for b in blocks]
+            if not any(user_text):
+                continue
+            origin = compute_origin(line, where)
+            line_uuid = get_required(line, "uuid", str, where)
+            for idx, block in enumerate(blocks):
+                if user_text[idx]:
+                    db.execute(
+                        "UPDATE blocks SET origin = ? WHERE id = ? AND origin IS NOT ?",
+                        (origin, compute_block_id(line_uuid, idx, block), origin),
+                    )
+    # Transcripts since deleted: a queued message without a sender was a person's.
+    db.execute("UPDATE blocks SET origin = 'human' WHERE origin = 'prompt'")
+    db.execute(trigger)
 
 
 def find_session_files(transcript: Path) -> list[Path]:
