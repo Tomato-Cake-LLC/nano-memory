@@ -68,6 +68,17 @@ def test_ingests_blocks_and_searches_tool_results(db, tmp_path):
     assert hit == ("Bash", "switch.deck_lighting is off")
 
 
+def test_attached_pdfs_are_stored_with_the_images(db, tmp_path):
+    transcript = tmp_path / "s1.jsonl"
+    transcript.write_bytes(make_line("user", [{"type": "document", "source": {
+        "type": "base64", "media_type": "application/pdf", "data": "JVBERg=="}}]))
+    assert update_file(db, transcript) == 1
+    assert db.execute("SELECT kind, text FROM blocks").fetchall() == [("document", None)]
+    assert db.execute("SELECT idx, media_type, data FROM images").fetchall() == [
+        (0, "application/pdf", b"%PDF")
+    ]
+
+
 def test_partial_line_waits_and_reruns_add_nothing(db, tmp_path):
     transcript = tmp_path / "s1.jsonl"
     full = make_line("user", "hello there")

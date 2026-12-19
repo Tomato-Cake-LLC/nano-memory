@@ -387,7 +387,8 @@ def compute_blocks(message: dict, where: str) -> list[dict]:
             row["tool_use_id"] = block["tool_use_id"]
             row["is_error"] = int(bool(block.get("is_error")))
             row["text"], row["images"] = compute_result(block.get("content", ""), where)
-        elif kind == "image":
+        # A user-attached PDF is shaped like an image, so it shares the images table.
+        elif kind in ("image", "document"):
             row["text"] = None
             row["images"] = [(0, *compute_image(block, where))]
         else:
@@ -724,7 +725,9 @@ def update_file_memories(
             try:
                 put(ts, project, name, str(path), description, body)
             except sqlite3.IntegrityError as error:
-                problems.append((path, f"{error}: the description is {len(description)} chars"))
+                problems.append((
+                    path, f"{error}: name {name!r}, description {len(description)} chars"
+                ))
                 continue
             latest[(project, name)] = (ts, str(path), description, body)
         swept = {plans, *(root for _, root in skill_roots)}
